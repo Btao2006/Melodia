@@ -1,0 +1,483 @@
+name: Auto Release Custom App ID
+
+# 定时追踪上游 ShuiGongYU/Melodia 的新 Release，直接拉取上游源码在 CI 内动态替换包名
+# 与应用内更新源，仅构建 Android 正式签名 APK 并自动发布到本仓库 Releases。
+# 不依赖 merge-upstream，彻底规避上游改动工作流文件或 build.gradle.kts 导致的同步失败。
+on:
+  schedule:
+    # 每 2 小时检查一次上游发布（避开整点高峰）
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '指定上游 Tag 或分支（留空自动检测上游最新未发布 Release，如 v2.7.2；填 main 可编最新提交）'
+        required: false
+        default: ''
+        type: string
+      target_package:
+        description: '目标 applicationId（留空读取仓库变量 CUSTOM_APP_ID，默认 com.spotify.music）'
+        required: false
+        default: ''
+        type: string
+      include_prerelease:
+        description: '自动检测时是否同步 beta/rc 预发布版'
+        required: false
+        default: true
+        type: boolean
+      force_rebuild:
+        description: '即使当前仓库已有该版本 Release 也强制重编并覆盖 APK'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-custom-id
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_repo: ${{ steps.resolve.outputs.upstream_repo }}
+      upstream_ref: ${{ steps.resolve.outputs.upstream_ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      version_name: ${{ steps.resolve.outputs.version_name }}
+      version_code: ${{ steps.resolve.outputs.version_code }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      target_package: ${{ steps.resolve.outputs.target_package }}
+      release_exists: ${{ steps.resolve.outputs.release_exists }}
+      upstream_release_url: ${{ steps.resolve.outputs.upstream_release_url }}
+
+    steps:
+      - name: Detect upstream updates
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'ShuiGongYU/Melodia' }}
+          TARGET_PACKAGE: ${{ inputs.target_package || vars.CUSTOM_APP_ID || 'com.spotify.music' }}
+          INPUT_REF: ${{ inputs.ref || '' }}
+          INCLUDE_PRERELEASE: ${{ github.event_name != 'workflow_dispatch' || inputs.include_prerelease }}
+          FORCE_REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          upstream_repo = os.environ["UPSTREAM_REPO"].strip()
+          fork_repo = os.environ["GITHUB_REPOSITORY"].strip()
+          target_package = os.environ["TARGET_PACKAGE"].strip() or "com.spotify.music"
+          input_ref = os.environ["INPUT_REF"].strip()
+          include_prerelease = os.environ["INCLUDE_PRERELEASE"].lower() == "true"
+          force_rebuild = os.environ["FORCE_REBUILD"].lower() == "true"
+
+
+          def gh_api(path: str):
+              r = subprocess.run(
+                  ["gh", "api", path],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+              )
+              if r.returncode != 0:
+                  raise RuntimeError(f"gh api {path} failed: {r.stderr.strip()}")
+              return json.loads(r.stdout)
+
+
+          def resolve_version_code(tag: str):
+              """Exact match with Melodia VersionCodeResolver.kt."""
+              name = tag[1:] if tag.startswith("v") else tag
+              if "-" in name:
+                  base, suffix = name.split("-", 1)
+              else:
+                  base, suffix = name, ""
+              parts = base.split(".")
+              if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                  return None
+              major, minor, patch = (int(p) for p in parts)
+              if not suffix:
+                  sub_code = 99
+                  is_pre = False
+              else:
+                  if "." not in suffix:
+                      return None
+                  kind, num_s = suffix.split(".", 1)
+                  if not num_s.isdigit():
+                      return None
+                  num = int(num_s)
+                  if kind == "beta" and 0 <= num <= 49:
+                      sub_code = num
+                  elif kind == "rc" and 0 <= num <= 48:
+                      sub_code = 50 + num
+                  else:
+                      return None
+                  is_pre = True
+              code = (major * 10000 + minor * 100 + patch) * 100 + sub_code
+              return name, code, is_pre
+
+
+          def emit(data: dict):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  for k, v in data.items():
+                      f.write(f"{k}={v}\n")
+              for k, v in data.items():
+                  print(f"{k}={v}")
+
+
+          fork_releases = gh_api(f"repos/{fork_repo}/releases?per_page=50")
+          fork_by_tag = {}
+          for rel in fork_releases:
+              if rel.get("draft"):
+                  continue
+              has_apk = any(a.get("name", "").endswith(".apk") for a in rel.get("assets", []))
+              fork_by_tag[rel["tag_name"]] = {"has_apk": has_apk}
+
+          upstream_releases_raw = gh_api(f"repos/{upstream_repo}/releases?per_page=20")
+          upstream_releases = []
+          for rel in upstream_releases_raw:
+              if rel.get("draft"):
+                  continue
+              parsed = resolve_version_code(rel["tag_name"])
+              if not parsed:
+                  continue
+              vname, vcode, is_pre = parsed
+              upstream_releases.append(
+                  {
+                      "tag": rel["tag_name"],
+                      "vname": vname,
+                      "vcode": vcode,
+                      "prerelease": bool(rel.get("prerelease")) or is_pre,
+                      "url": rel.get("html_url", f"https://github.com/{upstream_repo}/releases/tag/{rel['tag_name']}"),
+                  }
+              )
+
+          if input_ref:
+              parsed = resolve_version_code(input_ref)
+              if parsed:
+                  vname, vcode, is_pre = parsed
+                  rel_tag = input_ref if input_ref.startswith("v") else f"v{input_ref}"
+                  existing = fork_by_tag.get(rel_tag)
+                  release_exists = existing is not None
+                  should_build = force_rebuild or (not existing) or (not existing["has_apk"])
+                  matched = next((r for r in upstream_releases if r["tag"] == rel_tag), None)
+                  emit(
+                      {
+                          "should_build": "true" if should_build else "false",
+                          "upstream_repo": upstream_repo,
+                          "upstream_ref": rel_tag,
+                          "release_tag": rel_tag,
+                          "version_name": vname,
+                          "version_code": str(vcode),
+                          "is_prerelease": "true" if (matched["prerelease"] if matched else is_pre) else "false",
+                          "target_package": target_package,
+                          "release_exists": "true" if release_exists else "false",
+                          "upstream_release_url": matched["url"] if matched else f"https://github.com/{upstream_repo}/tree/{rel_tag}",
+                      }
+                  )
+                  sys.exit(0)
+              else:
+                  # Branch or commit snapshot build
+                  commit = gh_api(f"repos/{upstream_repo}/commits/{input_ref}")
+                  sha = commit["sha"]
+                  short_sha = sha[:7]
+                  latest = max(upstream_releases, key=lambda r: r["vcode"], default=None)
+                  base_vname = latest["vname"].split("-")[0] if latest else "1.0.0"
+                  vcode = (latest["vcode"] if latest else 1000099) + 1
+                  vname = f"{base_vname}-dev.{short_sha}"
+                  rel_tag = f"dev-{short_sha}"
+                  existing = fork_by_tag.get(rel_tag)
+                  release_exists = existing is not None
+                  should_build = force_rebuild or (not existing) or (not existing["has_apk"])
+                  emit(
+                      {
+                          "should_build": "true" if should_build else "false",
+                          "upstream_repo": upstream_repo,
+                          "upstream_ref": sha,
+                          "release_tag": rel_tag,
+                          "version_name": vname,
+                          "version_code": str(vcode),
+                          "is_prerelease": "true",
+                          "target_package": target_package,
+                          "release_exists": "true" if release_exists else "false",
+                          "upstream_release_url": f"https://github.com/{upstream_repo}/commit/{sha}",
+                      }
+                  )
+                  sys.exit(0)
+
+          if not upstream_releases:
+              print("No valid semver releases found in upstream.")
+              emit({"should_build": "false"})
+              sys.exit(0)
+
+          stables = [r for r in upstream_releases if not r["prerelease"]]
+          latest_stable = max(stables, key=lambda r: r["vcode"], default=None)
+          latest_any = max(upstream_releases, key=lambda r: r["vcode"])
+
+          # Track latest stable release, plus latest prerelease when newer than latest stable.
+          candidates = []
+          if latest_stable:
+              candidates.append(latest_stable)
+          if include_prerelease and (not latest_stable or latest_any["vcode"] > latest_stable["vcode"]):
+              candidates.append(latest_any)
+
+          chosen = None
+          for c in candidates:
+              existing = fork_by_tag.get(c["tag"])
+              if not existing or not existing["has_apk"]:
+                  chosen = c
+                  break
+
+          if not chosen and force_rebuild:
+              chosen = latest_any if include_prerelease else (latest_stable or latest_any)
+
+          if not chosen:
+              print(
+                  f"Already up to date. Latest upstream tracked: "
+                  f"{[c['tag'] for c in candidates]}"
+              )
+              emit({"should_build": "false"})
+              sys.exit(0)
+
+          release_exists = chosen["tag"] in fork_by_tag
+          emit(
+              {
+                  "should_build": "true",
+                  "upstream_repo": upstream_repo,
+                  "upstream_ref": chosen["tag"],
+                  "release_tag": chosen["tag"],
+                  "version_name": chosen["vname"],
+                  "version_code": str(chosen["vcode"]),
+                  "is_prerelease": "true" if chosen["prerelease"] else "false",
+                  "target_package": target_package,
+                  "release_exists": "true" if release_exists else "false",
+                  "upstream_release_url": chosen["url"],
+              }
+          )
+          PY
+
+  build:
+    name: Build & Publish (${{ needs.check.outputs.release_tag }})
+    needs: check
+    if: ${{ needs.check.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout fork scripts
+        uses: actions/checkout@v4
+        with:
+          path: _fork
+          fetch-depth: 1
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.check.outputs.upstream_repo }}
+          ref: ${{ needs.check.outputs.upstream_ref }}
+          path: upstream
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record upstream commit
+        id: upstream_meta
+        run: |
+          FULL_SHA=$(git -C upstream rev-parse HEAD)
+          SHORT_SHA=$(git -C upstream rev-parse --short HEAD)
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Upstream commit: ${FULL_SHA}"
+
+      - name: Patch applicationId & update source (CI-only)
+        env:
+          TARGET_PACKAGE: ${{ needs.check.outputs.target_package }}
+        run: |
+          python3 _fork/.github/scripts/patch_app_id.py \
+            --repo-dir upstream \
+            --app-id "$TARGET_PACKAGE" \
+            --fork-repo "$GITHUB_REPOSITORY"
+          git -C upstream diff
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Decode & validate release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in RELEASE_KEYSTORE_BASE64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required secret: $var"
+              exit 1
+            fi
+          done
+          printf '%s\n' "$RELEASE_KEYSTORE_BASE64" \
+            | grep -v -- '-----BEGIN\|-----END' \
+            | tr -d '\r\n ' \
+            | base64 -d > upstream/melodia-release.jks
+          test -s upstream/melodia-release.jks || { echo "::error::Decoded keystore is empty"; exit 1; }
+          keytool -list -keystore upstream/melodia-release.jks -storepass "$RELEASE_STORE_PASSWORD" -alias "$RELEASE_KEY_ALIAS" >/dev/null
+          echo "Keystore validated for alias: $RELEASE_KEY_ALIAS"
+
+      - name: Build signed Android Release APK
+        working-directory: upstream
+        env:
+          RELEASE_STORE_FILE: melodia-release.jks
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          VERSION_NAME: ${{ needs.check.outputs.version_name }}
+          VERSION_CODE: ${{ needs.check.outputs.version_code }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease \
+            -PreleaseVersionName="$VERSION_NAME" \
+            -PreleaseVersionCode="$VERSION_CODE" \
+            --no-daemon
+
+      - name: Verify APK package, version & release signature
+        id: apk
+        env:
+          TARGET_PACKAGE: ${{ needs.check.outputs.target_package }}
+          EXPECTED_VERSION_NAME: ${{ needs.check.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ needs.check.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APKS=(upstream/app/build/outputs/apk/release/*-release.apk)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected 1 release APK, found ${#APKS[@]}: ${APKS[*]}"
+            exit 1
+          fi
+          RAW_APK="${APKS[0]}"
+          echo "Built APK: $RAW_APK"
+
+          BUILD_TOOLS=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)
+          AAPT2="$BUILD_TOOLS/aapt2"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          BADGING=$("$AAPT2" dump badging "$RAW_APK")
+          python3 - "$BADGING" "$TARGET_PACKAGE" "$EXPECTED_VERSION_CODE" "$EXPECTED_VERSION_NAME" <<'PY'
+          import re, sys
+          badging, exp_pkg, exp_code, exp_name = sys.argv[1:5]
+          m = re.search(
+              r"^package:\s+name='([^']+)'\s+versionCode='([^']+)'\s+versionName='([^']+)'",
+              badging,
+              re.MULTILINE,
+          )
+          if not m:
+              raise SystemExit(f"Failed to parse package line from aapt2 output:\n{badging[:400]}")
+          pkg, code, name = m.groups()
+          print(f"Verified aapt2: package={pkg}, versionCode={code}, versionName={name}")
+          if pkg != exp_pkg:
+              raise SystemExit(f"Package mismatch: expected {exp_pkg}, got {pkg}")
+          if code != exp_code:
+              raise SystemExit(f"versionCode mismatch: expected {exp_code}, got {code}")
+          if name != exp_name:
+              raise SystemExit(f"versionName mismatch: expected {exp_name}, got {name}")
+          PY
+
+          CERT_INFO=$("$APKSIGNER" verify --print-certs "$RAW_APK")
+          echo "$CERT_INFO"
+          if echo "$CERT_INFO" | grep -qi "Android Debug"; then
+            echo "::error::APK is signed with Android Debug key instead of release keystore"
+            exit 1
+          fi
+
+          mkdir -p dist
+          FINAL_NAME="Melodia-v${EXPECTED_VERSION_NAME}-${TARGET_PACKAGE}-arm64-v8a.apk"
+          cp "$RAW_APK" "dist/${FINAL_NAME}"
+          SHA256=$(sha256sum "dist/${FINAL_NAME}" | awk '{print $1}')
+          echo "apk_name=${FINAL_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          ls -lh "dist/${FINAL_NAME}"
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f upstream/melodia-release.jks
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Melodia-v${{ needs.check.outputs.version_name }}-${{ needs.check.outputs.target_package }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: ${{ needs.check.outputs.upstream_repo }}
+          UPSTREAM_REF: ${{ needs.check.outputs.upstream_ref }}
+          UPSTREAM_URL: ${{ needs.check.outputs.upstream_release_url }}
+          UPSTREAM_SHORT_SHA: ${{ steps.upstream_meta.outputs.short_sha }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          VERSION_NAME: ${{ needs.check.outputs.version_name }}
+          VERSION_CODE: ${{ needs.check.outputs.version_code }}
+          IS_PRERELEASE: ${{ needs.check.outputs.is_prerelease }}
+          RELEASE_EXISTS: ${{ needs.check.outputs.release_exists }}
+          TARGET_PACKAGE: ${{ needs.check.outputs.target_package }}
+          APK_NAME: ${{ steps.apk.outputs.apk_name }}
+          APK_SHA256: ${{ steps.apk.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_BODY=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${UPSTREAM_REF}" --jq '.body // ""' 2>/dev/null || true)
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "- **包名 (applicationId)**: \`${TARGET_PACKAGE}\`"
+            echo "- **版本**: \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"
+            echo "- **上游版本**: [${UPSTREAM_REPO}@${UPSTREAM_REF}](${UPSTREAM_URL}) (\`${UPSTREAM_SHORT_SHA}\`)"
+            echo "- **应用内更新源**: 已自动指向 \`${GITHUB_REPOSITORY}\`"
+            echo "- **APK**: \`${APK_NAME}\`"
+            echo "- **SHA-256**: \`${APK_SHA256}\`"
+            if [ -n "$UPSTREAM_BODY" ]; then
+              echo ""
+              echo "---"
+              echo ""
+              echo "$UPSTREAM_BODY"
+            fi
+          } > "$NOTES_FILE"
+
+          TITLE="Melodia ${RELEASE_TAG} (${TARGET_PACKAGE})"
+
+          if [ "$RELEASE_EXISTS" = "true" ] || gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "dist/${APK_NAME}" --clobber
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --prerelease
+            else
+              gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --prerelease=false
+            fi
+          else
+            ARGS=(release create "$RELEASE_TAG" "dist/${APK_NAME}" --target main --title "$TITLE" --notes-file "$NOTES_FILE")
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi
+
+      - name: Best-effort sync fork main branch
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main \
+            || echo "::notice::Skipped fork main merge-upstream (does not affect custom APK release)."

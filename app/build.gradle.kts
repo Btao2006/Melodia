@@ -37,10 +37,7 @@ android {
     }
 
     defaultConfig {
-        // fork 可通过 -PcustomApplicationId=<id> 覆盖包名（CI 从仓库变量 CUSTOM_APP_ID 传入，空值回退默认），namespace 保持不变
-        applicationId = (project.findProperty("customApplicationId") as String?)
-            ?.takeIf { it.isNotBlank() }
-            ?: "com.lin0721.linmusic"
+        applicationId = "com.lin0721.linmusic"
         minSdk = 26
         targetSdk = 36
         // CI 打 tag 发布时通过 -PreleaseVersionCode/-PreleaseVersionName 覆盖，本地构建保持默认值
