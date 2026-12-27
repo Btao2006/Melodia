@@ -132,7 +132,23 @@ jobs:
           ./gradlew :app:assembleRelease \
             -PreleaseVersionName=${{ needs.version.outputs.name }} \
             -PreleaseVersionCode=${{ needs.version.outputs.code }} \
+            -PcustomApplicationId='${{ vars.CUSTOM_APP_ID }}' \
             --no-daemon
+
+      # build.gradle.kts 对空/未设置的 CUSTOM_APP_ID 回退默认包名，这里按同一规则确定期望值
+      - name: 校验 APK 包名
+        env:
+          CUSTOM_APP_ID: ${{ vars.CUSTOM_APP_ID }}
+        run: |
+          APK=app/build/outputs/apk/release/Melodia-v${{ needs.version.outputs.name }}-release.apk
+          AAPT=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -type d | sort -V | tail -1)/aapt2
+          PKG=$("$AAPT" dump badging "$APK" | grep -m1 '^package:' | sed -E "s/.*name='([^']+)'.*/\1/")
+          EXPECTED=${CUSTOM_APP_ID:-com.lin0721.linmusic}
+          echo "APK 包名: $PKG（期望 $EXPECTED）"
+          if [ "$PKG" != "$EXPECTED" ]; then
+            echo "包名不符：期望 $EXPECTED，实际 $PKG" >&2
+            exit 1
+          fi
 
       # 四项签名 secret 缺任一项时 build.gradle.kts 会静默退回 debug 签名
       - name: 校验正式签名生效
