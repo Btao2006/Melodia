@@ -426,6 +426,9 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          # 本 job 的 checkout 都带 path，工作区根目录不是 git 仓库；
+          # gh release create --target 需要 git，显式指定仓库避免 fatal: not a git repository
+          GH_REPO: ${{ github.repository }}
           UPSTREAM_REPO: ${{ needs.check.outputs.upstream_repo }}
           UPSTREAM_REF: ${{ needs.check.outputs.upstream_ref }}
           UPSTREAM_URL: ${{ needs.check.outputs.upstream_release_url }}
