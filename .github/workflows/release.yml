@@ -142,7 +142,7 @@ jobs:
         run: |
           APK=app/build/outputs/apk/release/Melodia-v${{ needs.version.outputs.name }}-release.apk
           AAPT=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -maxdepth 1 -type d | sort -V | tail -1)/aapt2
-          PKG=$("$AAPT" dump badging "$APK" | grep -m1 '^package:' | sed -E "s/.*name='([^']+)'.*/\1/")
+          PKG=$("$AAPT" dump badging "$APK" | grep -m1 '^package:' | sed -E "s/^package: name='([^']+)'.*$/\1/")
           EXPECTED=${CUSTOM_APP_ID:-com.lin0721.linmusic}
           echo "APK 包名: $PKG（期望 $EXPECTED）"
           if [ "$PKG" != "$EXPECTED" ]; then
