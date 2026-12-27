@@ -459,15 +459,15 @@ jobs:
 
           TITLE="Melodia ${RELEASE_TAG} (${TARGET_PACKAGE})"
 
-          if [ "$RELEASE_EXISTS" = "true" ] || gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "dist/${APK_NAME}" --clobber
+          if [ "$RELEASE_EXISTS" = "true" ] || gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "dist/${APK_NAME}" -R "$GITHUB_REPOSITORY" --clobber
             if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --prerelease
+              gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file "$NOTES_FILE" --prerelease
             else
-              gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --prerelease=false
+              gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file "$NOTES_FILE" --prerelease=false
             fi
           else
-            ARGS=(release create "$RELEASE_TAG" "dist/${APK_NAME}" --target main --title "$TITLE" --notes-file "$NOTES_FILE")
+            ARGS=(release create "$RELEASE_TAG" "dist/${APK_NAME}" -R "$GITHUB_REPOSITORY" --target main --title "$TITLE" --notes-file "$NOTES_FILE")
             if [ "$IS_PRERELEASE" = "true" ]; then
               ARGS+=(--prerelease)
             fi
